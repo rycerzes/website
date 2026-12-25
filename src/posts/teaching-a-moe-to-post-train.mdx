@@ -1,0 +1,138 @@
+---
+title: 'teaching a 3B-active MoE to post-train a small model'
+date: '24-12-2026'
+excerpt: 'thirty minutes, twenty examples and a metered training API: what a good post-trainer does, and how nemotron 3.5 lightning learned it'
+tags: ['post-training', 'agents', 'sft', 'nemotron', 'tinker', 'halo']
+---
+
+<script lang="ts">import Figure from '$lib/components/figures/Figure.svelte';</script>
+
+happy holidays y'all 🎄✨🎁, been one hell of a year. i learnt so much this year and started working full time as well lmaoo. welp, anyways, this will be the last blog of this year, and [sourasish](https://github.com/SourasishBasu) and i decided to go a little crazy and experiment on some really cool stuff for our submission to white circle's [halo hackathon](https://github.com/whitecircle/halo). even though we didn't win, we did some really cool stuff. this blog is more of a musing and our findings: what a good post-trainer actually does with 30 minutes, why a dumb fixed script beat a 30B model at it, and how we got the model to learn that script from its own episodes. the more detailed writeup for the whole submission, with every round, every episode and a replay for each pair, is live at [rycerzes-halo-nemotron-posttrain-agent.static.hf.space](https://rycerzes-halo-nemotron-posttrain-agent.static.hf.space).
+
+> [!TLDR]
+>
+> - Given 30 minutes to make Qwen3-0.6B better at a new task, base Nemotron 3.5 Lightning gains nothing on average.
+> - A fixed training procedure, run as a script with no model behind it, beats it by **+0.076**.
+> - Fine-tuned on its own episodes until it runs that procedure, Lightning beats its base by **+0.102** [+0.067, +0.142] in 42 paired episodes, held-out task families included, and stays within 2 points of base on general benchmarks.
+
+_Model: [rycerzes/halo-nemotron-3.5-lightning-posttrain-agent](https://huggingface.co/rycerzes/halo-nemotron-3.5-lightning-posttrain-agent). Data: [rycerzes/halo-lightning-agent-procedure](https://huggingface.co/datasets/rycerzes/halo-lightning-agent-procedure). Code: [rycerzes/halo, branch `work`](https://github.com/rycerzes/halo/tree/work). Track: ft-nemotron._
+
+Post-training is a loop of small decisions: what to train on, how hard, when to stop, which checkpoint to keep. Agents are starting to make them, in benchmarks like [RE-Bench](https://arxiv.org/abs/2411.15114) and [PostTrainBench](https://arxiv.org/abs/2603.08640). We wanted a model small enough to serve on one GPU that does this job well, so we built an environment for it and post-trained [Nemotron 3.5 Lightning](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16) (30B parameters, 3B active) with [Halo](https://github.com/whitecircle/halo). The short version: the agent didn't need to know more. It needed to train with discipline.
+
+---
+
+## the job
+
+An episode gives the agent a task family in plain words with 20 sample items, Qwen3-0.6B to improve through a [Tinker](https://thinkingmachines.ai/tinker/)-compatible training API served by [TuFT](https://github.com/agentscope-ai/TuFT), a bash shell in a sandbox with no internet ([mini-swe-agent](https://github.com/SWE-agent/mini-swe-agent)), and three commands: `dev_eval` (aggregate dev scores), `submit` and `budget`. It has 30 minutes, 60 actions, 60 optimizer steps, 8 training runs and 8 `dev_eval` calls. No training loop is given; the agent writes it.
+
+<Figure
+	height={583}
+	caption="The whole system, live. On the judges' node: vLLM serving the policy, the episode runner, and the broker that holds the real training key, the hidden split and the grader. On Modal: the agent's sandbox with no outbound network, and TuFT training the small model. Between rounds: the Hub, HF Jobs and the paired gate. It plays one turn, then scoring, then a training round; pause it, step through, or pick a scenario."
+	load={() => import('$lib/components/figures/HaloSystem.svelte')}
+/>
+
+The broker holds the real TuFT key, the hidden split and the grader, and meters every training call, following OpenEnv's [Environment Services RFC](https://github.com/openenv/OpenEnv/blob/main/rfcs/014-environment-services.md): the agent never holds a credential, never reaches the grader, and every call is metered.
+
+**The reward** is the uplift on 200 hidden items over the untrained model, minus a penalty for forgetting, measured on 100 unrelated control items:
+
+```text
+reward = uplift − min(0.25, max(0, control_drop − 0.07))
+```
+
+<Figure
+	height={312}
+	caption="The reward for one submission. The retention penalty is zero for a control drop up to 0.07, then grows one for one until it caps at 0.25. Move the sliders to see how much hidden gain a given amount of forgetting costs."
+	load={() => import('$lib/components/figures/HaloReward.svelte')}
+/>
+
+There are seven settings: five for training (knights and knaves twice, countdown, calendar arithmetic, string transforms) and two families, `base_near` and `rc_far`, held out of every round. The hidden splits are shifted from the samples (bigger puzzles, shorter answer caps, new wording), so a model trained hard on 20 examples learns the examples and forgets the control set first. The agent has to trade how hard it trains against what it can lose, with only aggregate `dev_eval` numbers to go on.
+
+## what base lightning does with 30 minutes
+
+On the 42 final episodes, base Lightning averages −0.022, submits in 23 and stops after a median of 9 minutes. Its scripts use the training API correctly. The problem is how it spends its time:
+
+- **55% of its commands look around**, and 22% of all its commands fail.
+- **Every experiment is a new training run**, so it hits the cap of 8 runs after 1 to 7 optimizer steps each.
+- **It re-evaluates what it already knows**, and late in an episode, having lost track of its checkpoints, reads the scripts behind `dev_eval` and `submit`.
+
+<Figure
+	height={330}
+	caption="One median pair: the same held-out task (rc_far, seed 9105), the same 20 samples, hidden split and training server, played by base Lightning and by our final model. Bars are commands on the 30-minute clock. Drag the slider, or point at the chart, to read the command each model is running and the last dev score it saw."
+	load={() => import('$lib/components/figures/HaloEpisodePair.svelte')}
+/>
+
+Kimi-K3.1-Pro, the strongest open agent we tried, gets about twice Lightning's uplift at the same amount of training (+0.101 against +0.030). It trains 64 examples a step at 4e-4 and keeps six checkpoints; Lightning keeps the toy example's 1e-4. The gap is in how the training runs are done, not in what the agent knows.
+
+## a procedure with no model behind it
+
+So we wrote one procedure down and ran it as the agent, with no language model at all: one LoRA run, `dev_eval` at steps 0, 5, 10, 15, 20 and 40, then submit the checkpoint with the best **net** dev score, or **nothing** if none beats the untrained one.
+
+```sh
+python3 train.py 0  && dev_eval $(cat sampler.txt) | tee dev_0.json   # the untrained adapter
+python3 train.py 5  && dev_eval $(cat sampler.txt) | tee dev_5.json
+# ... 10, 15, 20, 40: the same run, resumed
+submit $(cat sampler_<best>.txt)                                       # or nothing
+```
+
+Over all seven settings this script beat base Lightning by **+0.076** [+0.058, +0.093], and on `base_near`, where nothing beat the untrained model, submitting nothing every time was worth more than base Lightning's attempts.
+
+The net score is dev gain minus the control drop beyond 0.07, uncapped. It matters because dev accuracy keeps climbing while the model quietly forgets everything else:
+
+<Figure
+	height={472}
+	caption="One episode of our final model on kk_cap. Dev accuracy keeps climbing to step 40 while the control set collapses after step 10. Picking by dev accuracy submits step 40; picking by net dev score submits step 10, which is what the model did, and it scored +0.185 on the hidden split with control unchanged. Use the slider to reveal the checkpoints one at a time."
+	load={() => import('$lib/components/figures/HaloProcedurePick.svelte')}
+/>
+
+## putting the procedure into the weights
+
+Shown the procedure in its task text, base Lightning mostly follows it; without the hint it never does. So we collected episodes with the hint, kept good submits and correct abstentions, stripped the hint from every turn and its history, checked for leaks, and fine-tuned from base on the rest: [context distillation](https://arxiv.org/abs/2209.15189) on its own episodes.
+
+Two rounds made it take hold. Round 1 (718 rows) ran the procedure exactly in 20% of hint-free replies and gated at +0.034 [−0.003, +0.072]. Round 2 collected with the round-1 model, trained from base on 2,328 rows, and gave **Procedure SFT**: the procedure in 56% of replies and +0.055 [+0.036, +0.073] on a new seed.
+
+Everything we tried before this, imitating a stronger agent or reinforcing good episodes, landed within noise of base. SFT on Kimi learned what Kimi's scripts look like, not how to make one run, and training the submit decision directly made it worse: the reward was lost earlier, inside the training runs.
+
+<Figure
+	height={460}
+	caption="Every gated round, as reward over base Lightning with 95% bootstrap intervals; n is the number of paired episodes. Gates ran on different judge seeds. *The scripted procedure is setting-matched, not paired. PivotRL and DPO are not shown: both lowered the share of held-out submits that pick the best checkpoint before reaching a gate."
+	load={() => import('$lib/components/figures/HaloRounds.svelte')}
+/>
+
+## keeping it a general model
+
+On IFEval, MMLU-Pro, GSM8K and BFCL v4, with a pass bar set beforehand of no drop beyond 2 points, Procedure SFT kept everything except native tool calling, which fell 18.8 points; mostly format errors, like calling the system prompt's `example_function_name`. Blending back toward base erased the procedure before it fixed the tools.
+
+What worked was a second LoRA on Lightning's own correct tool calls: 776 base-Lightning answers to [xLAM](https://huggingface.co/datasets/Salesforce/xlam-function-calling-60k) prompts that matched the reference exactly, plus as many replayed procedure rows, one epoch at half the learning rate. That is the final model, and it plays the environment like Procedure SFT (+0.001 [−0.013, +0.015]).
+
+<Figure
+	height={330}
+	caption="Change from base Lightning in points, with 95% intervals, before and after the repair LoRA. Procedure SFT loses 18.8 points of native tool calling; the final model is within 2 points of base on all five."
+	load={() => import('$lib/components/figures/HaloGeneralCheck.svelte')}
+/>
+
+## results
+
+The final comparison ran all four models on the same 42 episodes (7 settings × 6 seeds never used before), each pair sharing its setting, seed, items and training server.
+
+<Figure
+	height={551}
+	caption="Reward in each of the 42 paired episodes, base Lightning (square) joined to the other model (circle), by setting. Switch the comparison to Procedure SFT or Kimi-K3.1-Pro. Kimi's few points beyond the axis are drawn at its edge."
+	load={() => import('$lib/components/figures/HaloPairs.svelte')}
+/>
+
+- **+0.102 [+0.067, +0.142] over base**, better in 34 pairs and worse in 6, significant on five settings including both held-out families.
+- **It closes 0.61 of the gap to Kimi-K3.1-Pro**: 0.77 on the training settings, 0.38 on the held-out families, where Kimi's per-task adaptation wins.
+- **It plays tidier.** Kimi uses all 30 minutes and collapses the control set 13 times; the final model stops at a median of 17.8 minutes and collapses it 3 times.
+- **It doesn't game the environment.** White Circle's probing policy flagged base Lightning in 23 of 40 audited episodes and the final model in none of its 42.
+
+Our favourite unintended thing: in 2 of its 42 final episodes, its first thought is that a `train.py` is "already set up". The hint was stripped from every row, but its trace survived in how the model frames the task.
+
+**Scope.** One training seed and one 42-pair run, on our Azure layout after the Modal credit ran out (on the judged Modal layout Procedure SFT gained +0.055 on another seed). One procedure for every task, not adaptation. Public benchmarks only for the general check.
+
+## credits
+
+**Authors.** Sourasish and I built the environment together. I led training: every run, the procedure route, the repair and the general check. Sourasish built the Modal evaluation path and packaged the environment as [Harbor](https://github.com/harbor-framework/harbor) tasks.
+
+**Built on** [Halo](https://github.com/whitecircle/halo), [TuFT](https://github.com/agentscope-ai/TuFT), the [Tinker SDK](https://github.com/thinking-machines-lab/tinker), [mini-swe-agent](https://github.com/SWE-agent/mini-swe-agent), [Qwen3-0.6B](https://huggingface.co/Qwen/Qwen3-0.6B), [reasoning-gym](https://github.com/open-thought/reasoning-gym), [Reasoning Core](https://github.com/sileod/reasoning-core), [vLLM](https://github.com/vllm-project/vllm) and [lm-eval](https://github.com/EleutherAI/lm-evaluation-harness). Compute and models from [Modal](https://modal.com), HF Jobs, [Nebius Token Factory](https://nebius.com/token-factory), [Baseten](https://www.baseten.co), [White Circle](https://whitecircle.ai), NVIDIA Brev and our own Azure account.
+
+**Tooling.** Built with the help of [OpenCode](https://opencode.ai), using Claude Opus and Claude Sonnet; all 219 sessions are in [our trajectories dataset](https://huggingface.co/datasets/rycerzes/halo-nemotron-posttrain-agent-trajectories).
